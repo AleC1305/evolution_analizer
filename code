@@ -1,0 +1,228 @@
+import tkinter as tk
+from tkinter import filedialog, messagebox, simpledialog, ttk
+import pandas as pd
+import numpy as np
+import os
+import glob
+from matplotlib.figure import Figure
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+# WAŻNE: Dodajemy import RectangleSelector
+from matplotlib.widgets import RectangleSelector
+from sklearn.decomposition import PCA
+
+class SpectraAnalyzer(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Analizator Widm Ewolucyjnych")
+        self.geometry("1200x800")
+
+        self.y_data = None
+        self.x_axis = None
+        self.spectra_labels = None
+        self.pca_colorbar = None
+        # Zmienne do przechowywania oryginalnego widoku i selektora
+        self.original_limits = None
+        self.rect_selector = None
+
+        self.create_widgets()
+
+    def create_widgets(self):
+        top_frame = tk.Frame(self, bd=2, relief=tk.RAISED)
+        top_frame.pack(pady=5, padx=10, fill=tk.X)
+        
+        btn_load = tk.Button(top_frame, text="Wczytaj Widma z Folderu", command=self.load_from_folder, bg="#ccebff", font=("Helvetica", 10, "bold"))
+        btn_load.pack(side=tk.LEFT, padx=10, pady=5)
+        
+        self.notebook = ttk.Notebook(self)
+        self.notebook.pack(expand=True, fill='both', padx=10, pady=5)
+
+        self.tab_spectra = ttk.Frame(self.notebook)
+        self.notebook.add(self.tab_spectra, text='Wizualizacja Widm')
+        self.create_spectra_tab()
+        
+        self.tab_wfa = ttk.Frame(self.notebook)
+        self.notebook.add(self.tab_wfa, text='Analiza Ewolucyjna (WFA)')
+        self.create_wfa_tab()
+
+        self.tab_pca = ttk.Frame(self.notebook)
+        self.notebook.add(self.tab_pca, text='Analiza PCA')
+        self.create_pca_tab()
+
+    def load_from_folder(self):
+        folder_path = filedialog.askdirectory(title="Wybierz folder z plikami CSV")
+        if not folder_path: return
+
+        try:
+            file_list = sorted(glob.glob(os.path.join(folder_path, '*.csv')))
+            if not file_list:
+                messagebox.showwarning("Brak plików", "W folderze nie znaleziono plików .csv."); return
+
+            all_y, x_axis_from_first_file = [], None
+            for i, f in enumerate(file_list):
+                df = pd.read_csv(f, header=None)
+                if df.shape[1] < 2: raise ValueError(f"Plik {os.path.basename(f)} ma nieprawidłowy format.")
+                if i == 0: x_axis_from_first_file = df.iloc[:, 0].values
+                all_y.append(df.iloc[:, 1].values)
+
+            self.x_axis = x_axis_from_first_file
+            self.y_data = np.array(all_y)
+            self.spectra_labels = [os.path.basename(f) for f in file_list]
+
+            self.plot_spectra()
+            self.notebook.select(self.tab_spectra)
+            messagebox.showinfo("Sukces", f"Wczytano {len(self.spectra_labels)} widm.")
+
+        except Exception as e:
+            messagebox.showerror("Błąd wczytywania", f"Wystąpił błąd: {e}\n\nSprawdź format plików (2 kolumny: X, Y, bez nagłówka).")
+
+    def create_spectra_tab(self):
+        main_frame = ttk.Frame(self.tab_spectra)
+        main_frame.pack(fill=tk.BOTH, expand=True)
+        analysis_panel = ttk.Frame(main_frame)
+        analysis_panel.pack(fill=tk.X, padx=5, pady=5)
+        ttk.Button(analysis_panel, text="Uruchom Analizę Ewolucyjną (WFA)", command=self.open_analysis_dialog).pack(side=tk.LEFT)
+        ttk.Button(analysis_panel, text="Uruchom Analizę PCA Całego Zbioru", command=self.run_full_pca).pack(side=tk.LEFT, padx=10)
+        
+        self.fig_spectra = Figure(dpi=100)
+        self.ax_spectra = self.fig_spectra.add_subplot(111)
+        self.canvas_spectra = FigureCanvasTkAgg(self.fig_spectra, master=main_frame)
+        self.canvas_spectra.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+        
+        # --- NOWA LOGIKA PRZYBLIŻANIA I ODDALANIA ---
+        # 1. Tworzymy RectangleSelector do przybliżania lewym przyciskiem
+        self.rect_selector = RectangleSelector(
+            self.ax_spectra, self.on_zoom_select,
+            useblit=True, button=[1], minspanx=5, minspany=5,
+            spancoords='pixels', interactive=True
+        )
+        # 2. Podłączamy nasłuchiwanie kliknięć myszy dla prawego przycisku
+        self.canvas_spectra.mpl_connect('button_press_event', self.on_zoom_reset)
+
+    def on_zoom_select(self, eclick, erelease):
+        """Funkcja wywoływana po zaznaczeniu obszaru lewym przyciskiem."""
+        x1, y1 = eclick.xdata, eclick.ydata
+        x2, y2 = erelease.xdata, erelease.ydata
+        
+        if x1 is not None and x2 is not None:
+            self.ax_spectra.set_xlim(sorted((x1, x2)))
+            self.ax_spectra.set_ylim(sorted((y1, y2)))
+            self.canvas_spectra.draw()
+
+    def on_zoom_reset(self, event):
+        """Funkcja wywoływana przy każdym kliknięciu; reaguje na prawy przycisk."""
+        # W matplotlib, event.button == 3 to prawy przycisk
+        if event.button == 3:
+            if self.original_limits:
+                xlim, ylim = self.original_limits
+                self.ax_spectra.set_xlim(xlim)
+                self.ax_spectra.set_ylim(ylim)
+                self.canvas_spectra.draw()
+
+    def plot_spectra(self):
+        if self.y_data is None: return
+        self.ax_spectra.clear()
+        for i in range(self.y_data.shape[0]):
+            self.ax_spectra.plot(self.x_axis, self.y_data[i, :], lw=0.7)
+        self.ax_spectra.set_title(f"Wizualizacja {self.y_data.shape[0]} wczytanych widm")
+        self.ax_spectra.set_xlabel("PPM / Liczba falowa")
+        self.ax_spectra.set_ylabel("Intensywność")
+        self.ax_spectra.grid(True)
+        
+        # --- NOWA LOGIKA ODWRÓCENIA OSI I ZAPISU WIDOKU ---
+        # 1. Odwracamy oś X
+        self.ax_spectra.invert_xaxis()
+        
+        # 2. Zapisujemy granice ORYGINALNEGO widoku, aby móc do niego wrócić
+        self.original_limits = (self.ax_spectra.get_xlim(), self.ax_spectra.get_ylim())
+        
+        self.canvas_spectra.draw()
+        
+    def create_wfa_tab(self):
+        self.fig_wfa = Figure(dpi=100); self.ax_wfa = self.fig_wfa.add_subplot(111)
+        self.ax_wfa.set_title("Tutaj pojawią się wyniki analizy WFA / AutoWFA")
+        self.canvas_wfa = FigureCanvasTkAgg(self.fig_wfa, self.tab_wfa); self.canvas_wfa.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+    
+    def create_pca_tab(self):
+        self.fig_pca = Figure(figsize=(9, 7), dpi=100)
+        self.ax_scores = self.fig_pca.add_subplot(2, 2, 1)
+        self.ax_loadings1 = self.fig_pca.add_subplot(2, 2, 2)
+        self.ax_loadings2 = self.fig_pca.add_subplot(2, 2, 4)
+        self.canvas_pca = FigureCanvasTkAgg(self.fig_pca, self.tab_pca)
+        self.canvas_pca.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+
+    def open_analysis_dialog(self):
+        if self.y_data is None: messagebox.showerror("Błąd", "Najpierw wczytaj dane."); return
+        dialog = tk.Toplevel(self); dialog.title("Ustawienia Analizy"); dialog.geometry("350x200")
+        method_var = tk.StringVar(value="AutoWFA")
+        ttk.Radiobutton(dialog, text="AutoWFA (wg. wskaźnika Malinowskiego)", variable=method_var, value="AutoWFA").pack(anchor=tk.W)
+        ttk.Radiobutton(dialog, text="WFA (wg. wariancji)", variable=method_var, value="WFA").pack(anchor=tk.W)
+        tk.Label(dialog, text="Szerokość okna:").pack(); window_entry = tk.Entry(dialog); window_entry.insert(0, "50"); window_entry.pack()
+        tk.Label(dialog, text="Krok okna:").pack(); step_entry = tk.Entry(dialog); step_entry.insert(0, "10"); step_entry.pack()
+        def start():
+            try: self.run_evolutionary_analysis(int(window_entry.get()), int(step_entry.get()), method_var.get()); dialog.destroy()
+            except ValueError: messagebox.showerror("Błąd", "Wprowadź poprawne wartości.", parent=dialog)
+        tk.Button(dialog, text="Uruchom", command=start).pack(pady=10)
+
+    def run_evolutionary_analysis(self, window_size, step, method):
+        data_matrix = self.y_data
+        num_spectra, num_points = data_matrix.shape
+        if window_size > num_spectra: messagebox.showerror("Błąd", "Szerokość okna za duża."); return
+        results = []
+        for i in range(0, num_spectra - window_size + 1, step):
+            window = data_matrix[i:i + window_size, :]; window_centered = window - np.mean(window, axis=0)
+            pca = PCA(); pca.fit(window_centered)
+            if method == "WFA":
+                try: num_factors = np.where(np.cumsum(pca.explained_variance_ratio_) > 0.99)[0][0] + 1
+                except IndexError: num_factors = 1
+            else: num_factors = self.calculate_malinowski_factors(pca.explained_variance_, window_size, num_points)
+            results.append(num_factors)
+        self.plot_wfa_results(results, window_size, step, method)
+
+    def calculate_malinowski_factors(self, eigenvalues, rows, cols):
+        ind_values = []; max_factors = min(rows, cols) - 1
+        if max_factors < 1: return 1
+        for n in range(1, max_factors):
+            residuals_sum = np.sum(eigenvalues[n:])
+            if residuals_sum < 1e-10: ind_values.append(np.inf); continue
+            ind = residuals_sum / ((rows - n) * (cols - n)); ind_values.append(ind)
+        return np.argmin(ind_values) + 1 if ind_values else 1
+
+    def plot_wfa_results(self, wfa_results, window_size, step, method):
+        self.ax_wfa.clear()
+        x_axis_wfa = [i + window_size // 2 for i in range(0, len(wfa_results) * step, step)]
+        self.ax_wfa.plot(x_axis_wfa, wfa_results, marker='o', linestyle='-')
+        self.ax_wfa.set_title(f"Wyniki analizy {method}"); self.ax_wfa.set_xlabel("Numer widma (środek okna)")
+        self.ax_wfa.set_ylabel("Liczba znaczących faktorów"); self.ax_wfa.grid(True)
+        self.canvas_wfa.draw(); self.notebook.select(self.tab_wfa)
+
+    def run_full_pca(self):
+        if self.y_data is None: messagebox.showerror("Błąd", "Najpierw wczytaj dane."); return
+        data_matrix = self.y_data; data_centered = data_matrix - np.mean(data_matrix, axis=0)
+        n_components = min(data_matrix.shape) - 1
+        if n_components < 2: messagebox.showerror("Błąd PCA", "Za mało danych do analizy."); return
+        pca = PCA(n_components=n_components); scores = pca.fit_transform(data_centered)
+        self.plot_pca_results(scores, pca.components_, pca.explained_variance_ratio_)
+
+    def plot_pca_results(self, scores, loadings, explained_variance):
+        self.ax_scores.clear(); self.ax_loadings1.clear(); self.ax_loadings2.clear()
+        pc1_var, pc2_var = explained_variance[0] * 100, explained_variance[1] * 100
+        scatter = self.ax_scores.scatter(scores[:, 0], scores[:, 1], c=np.arange(scores.shape[0]), cmap='viridis', alpha=0.7)
+        self.ax_scores.set_title("Wykres Wyników (Scores)"); self.ax_scores.set_xlabel(f"PC1 ({pc1_var:.2f}%)")
+        self.ax_scores.set_ylabel(f"PC2 ({pc2_var:.2f}%)"); self.ax_scores.grid(True)
+        if self.pca_colorbar: self.pca_colorbar.remove()
+        self.pca_colorbar = self.fig_pca.colorbar(scatter, ax=self.ax_scores, label="Numer widma (czas)")
+        
+        # WAŻNE: Wykresy ładunków (loadings) również muszą mieć odwróconą oś X
+        self.ax_loadings1.plot(self.x_axis, loadings[0, :]); self.ax_loadings1.set_title("Ładunki dla PC1")
+        self.ax_loadings1.set_xlabel("PPM / Liczba falowa"); self.ax_loadings1.grid(True)
+        self.ax_loadings1.invert_xaxis()
+        
+        self.ax_loadings2.plot(self.x_axis, loadings[1, :]); self.ax_loadings2.set_title("Ładunki dla PC2")
+        self.ax_loadings2.set_xlabel("PPM / Liczba falowa"); self.ax_loadings2.grid(True)
+        self.ax_loadings2.invert_xaxis()
+        
+        self.fig_pca.tight_layout(pad=3.0); self.canvas_pca.draw(); self.notebook.select(self.tab_pca)
+
+if __name__ == "__main__":
+    app = SpectraAnalyzer()
+    app.mainloop() 
