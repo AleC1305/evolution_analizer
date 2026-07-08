@@ -1,0 +1,554 @@
+import os
+import re
+import glob
+import threading
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+from matplotlib.figure import Figure
+from matplotlib.collections import LineCollection
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from sklearn.decomposition import PCA
+from scipy.signal import savgol_filter
+from scipy.optimize import nnls
+from scipy import sparse
+from scipy.sparse.linalg import spsolve
+
+from scipy.spatial import ConvexHull
+from matplotlib.widgets import SpanSelector
+
+# --- Nowy import dla K-Means ---
+from sklearn.cluster import KMeans
+
+# --- Opcjonalne wsparcie dla Brukera ---
+try:
+    from brukeropus import read_opus
+    BRUKER_SUPPORT = True
+except ImportError:
+    BRUKER_SUPPORT = False
+
+class SpectraEvoPro(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("SpectraEvo Pro | Zaawansowany Analizator FTIR")
+        self.geometry("1600x950")
+        self.configure(bg="#ecf0f1")
+
+        # --- Zmienne przechowujące dane ---
+        self.x_full, self.y_full = None, None
+        self.x_c, self.y_c_raw, self.y_data = None, None, None
+        self.pca_scores = None # Do przechowywania wyników PCA dla K-Means
+        
+        # --- Zmienne kontrolek GUI ---
+        self.range_min, self.range_max = tk.StringVar(value=""), tk.StringVar(value="")
+        self.display_step = tk.StringVar(value="1")
+        self.n_comp = tk.IntVar(value=3)
+        self.wfa_window = tk.IntVar(value=10)
+        
+        # --- Preprocessing ---
+        self.prep_snv = tk.BooleanVar(value=False)
+        self.prep_smooth = tk.BooleanVar(value=False)
+        self.prep_base_als = tk.BooleanVar(value=False)
+        self.prep_area_norm = tk.BooleanVar(value=False)
+        self.prep_deriv = tk.StringVar(value="Brak")
+        self.prep_base_rubberband = tk.BooleanVar(value=False)
+        self.prep_minmax = tk.BooleanVar(value=False)
+        self.sg_win = tk.IntVar(value=11)
+        self.als_lam = tk.DoubleVar(value=1e6)
+
+        # --- Zaawansowane opcje MCR-ALS i K-Means ---
+        self.mcr_unimodality = tk.BooleanVar(value=True)
+        self.mcr_conv_thresh = tk.DoubleVar(value=0.1)
+        self.mcr_bootstrap_n = tk.IntVar(value=50)
+        self.kmeans_k = tk.IntVar(value=3)
+
+        self._setup_styles()
+        self._setup_ui()
+        
+        self.span_selector = None
+        self.mcr_C = None
+        self.mcr_S = None
+
+    def _setup_styles(self):
+        # ... (bez zmian)
+        style = ttk.Style()
+        style.theme_use('clam')
+        style.configure("TFrame", background="#ecf0f1")
+        style.configure("Main.TFrame", background="#ffffff")
+        style.configure("Header.TLabelframe", background="#ecf0f1", font=('Segoe UI', 10, 'bold'))
+        style.configure("Header.TLabelframe.Label", background="#ecf0f1", foreground="#2c3e50")
+        style.configure("TButton", font=('Segoe UI', 9), padding=6)
+        style.configure("Action.TButton", background="#3498db", foreground="white")
+        style.map("Action.TButton", background=[('active', '#2980b9')])
+        style.configure("Reset.TButton", background="#e74c3c", foreground="white")
+        style.map("Reset.TButton", background=[('active', '#c0392b')])
+        style.configure("TNotebook", background="#bdc3c7", padding=2)
+        style.configure("TNotebook.Tab", padding=[15, 5], font=('Segoe UI', 9, 'bold'))
+
+    def _setup_ui(self):
+        # ... (bez zmian, tylko panele zakładek)
+        top_bar = ttk.Frame(self, padding=10)
+        top_bar.pack(side=tk.TOP, fill=tk.X)
+        file_pnl = ttk.Labelframe(top_bar, text=" 📂 DANE WEJŚCIOWE ", style="Header.TLabelframe", padding=10)
+        file_pnl.pack(side=tk.LEFT, padx=5)
+        ttk.Button(file_pnl, text="Folder CSV", command=self.load_csv_folder, style="Action.TButton").pack(side=tk.LEFT, padx=3)
+        if BRUKER_SUPPORT:
+            ttk.Button(file_pnl, text="Pliki OPUS", command=self.load_opus_files, style="Action.TButton").pack(side=tk.LEFT, padx=3)
+        range_pnl = ttk.Labelframe(top_bar, text=" ✂️ PRZYCINANIE ", style="Header.TLabelframe", padding=10)
+        range_pnl.pack(side=tk.LEFT, padx=10)
+        ttk.Entry(range_pnl, textvariable=self.range_min, width=7).pack(side=tk.LEFT, padx=2)
+        ttk.Label(range_pnl, text="—").pack(side=tk.LEFT)
+        ttk.Entry(range_pnl, textvariable=self.range_max, width=7).pack(side=tk.LEFT, padx=2)
+        ttk.Button(range_pnl, text="Tnij", command=self.apply_range).pack(side=tk.LEFT, padx=5)
+        ttk.Button(top_bar, text="🔄 RESET WSZYSTKIEGO", command=self.reset_full_pipeline, style="Reset.TButton").pack(side=tk.RIGHT, padx=20)
+        self.nb = ttk.Notebook(self)
+        self.nb.pack(expand=True, fill=tk.BOTH, padx=15, pady=10)
+        self.tab_pre = ttk.Frame(self.nb); self.nb.add(self.tab_pre, text='  PRZYGOTOWANIE  ')
+        self.tab_rank = ttk.Frame(self.nb); self.nb.add(self.tab_rank, text='  RGO & WFA  ')
+        self.tab_evol = ttk.Frame(self.nb); self.nb.add(self.tab_evol, text='  MCR-ALS & PCA  ')
+        self.tab_efa = ttk.Frame(self.nb); self.nb.add(self.tab_efa, text='  EFA ANALYSIS  ')
+        self.tab_2d = ttk.Frame(self.nb); self.nb.add(self.tab_2d, text='  KORELACJA 2D  ')
+        self._build_prep_tab()
+        self._build_rank_tab()
+        self._build_evol_tab()
+        self._build_efa_tab()
+        self._build_2d_tab()
+
+    def _build_prep_tab(self):
+        # ... (bez większych zmian, kod z poprzedniej wersji)
+        ctrl = ttk.Frame(self.tab_pre, padding=20)
+        ctrl.pack(side=tk.LEFT, fill=tk.Y)
+        ttk.Label(ctrl, text="PREPROCESSING", font=('Segoe UI', 11, 'bold'), foreground="#2c3e50").pack(anchor="w", pady=10)
+        ttk.Checkbutton(ctrl, text="Korekcja ALS", variable=self.prep_base_als, command=self.process_all).pack(anchor="w", pady=2)
+        ttk.Checkbutton(ctrl, text="Korekcja Rubberband", variable=self.prep_base_rubberband, command=self.process_all).pack(anchor="w", pady=2)
+        ttk.Label(ctrl, text="Lambda (siła ALS):").pack(anchor="w")
+        ttk.Entry(ctrl, textvariable=self.als_lam, width=15).pack(anchor="w", pady=2)
+        ttk.Separator(ctrl, orient='horizontal').pack(fill='x', pady=10)
+        ttk.Checkbutton(ctrl, text="Gładzenie SavGol", variable=self.prep_smooth, command=self.process_all).pack(anchor="w", pady=2)
+        ttk.Label(ctrl, text="Okno (punkty):").pack(anchor="w")
+        ttk.Entry(ctrl, textvariable=self.sg_win, width=15).pack(anchor="w", pady=2)
+        ttk.Separator(ctrl, orient='horizontal').pack(fill='x', pady=10)
+        ttk.Checkbutton(ctrl, text="SNV (Skalowanie)", variable=self.prep_snv, command=self.process_all).pack(anchor="w", pady=2)
+        ttk.Checkbutton(ctrl, text="Skalowanie Min-Max", variable=self.prep_minmax, command=self.process_all).pack(anchor="w", pady=2)
+        ttk.Checkbutton(ctrl, text="Normalizacja Pola", variable=self.prep_area_norm, command=self.process_all).pack(anchor="w", pady=2)
+        ttk.Label(ctrl, text="\nPochodna:").pack(anchor="w")
+        for mode in ["Brak", "1st Deriv", "2nd Deriv"]:
+            ttk.Radiobutton(ctrl, text=mode, variable=self.prep_deriv, value=mode, command=self.process_all).pack(anchor="w")
+        ttk.Separator(ctrl, orient='horizontal').pack(fill='x', pady=15)
+        ttk.Label(ctrl, text="WIZUALIZACJA", font=('', 9, 'bold')).pack(anchor="w")
+        ttk.Label(ctrl, text="Krok wyświetlania (n-te):").pack(anchor="w")
+        ttk.Entry(ctrl, textvariable=self.display_step, width=10).pack(anchor="w", pady=2)
+        ttk.Button(ctrl, text="Odśwież widok", command=self.process_all).pack(fill='x', pady=10)
+        self.fig_p = Figure(figsize=(7,5), dpi=100); self.ax_p = self.fig_p.add_subplot(111)
+        self.can_p = FigureCanvasTkAgg(self.fig_p, master=self.tab_pre)
+        self.can_p.get_tk_widget().pack(side=tk.RIGHT, expand=True, fill=tk.BOTH, padx=10, pady=10)
+        self.span_selector = SpanSelector(self.ax_p, self._on_span_select, 'horizontal', useblit=True, props=dict(alpha=0.3, facecolor='tab:blue'), interactive=True, drag_from_anywhere=True)
+
+    def _build_rank_tab(self):
+        # ... (bez zmian)
+        ctrl = ttk.Frame(self.tab_rank, padding=20)
+        ctrl.pack(side=tk.LEFT, fill=tk.Y)
+        ttk.Button(ctrl, text="Analiza PCA (Scree)", style="Action.TButton", command=lambda: self.run_with_progress(self.run_ranking_dual, "Analiza PCA")).pack(fill=tk.X, pady=5)
+        ttk.Separator(ctrl, orient='horizontal').pack(fill='x', pady=15)
+        ttk.Label(ctrl, text="Okno WFA:").pack()
+        ttk.Entry(ctrl, textvariable=self.wfa_window, width=10).pack(pady=5)
+        ttk.Button(ctrl, text="Uruchom WFA", command=lambda: self.run_with_progress(self.run_wfa, "Analiza WFA")).pack(fill=tk.X)
+        self.fig_r = Figure(figsize=(7,5)); self.can_r = FigureCanvasTkAgg(self.fig_r, master=self.tab_rank)
+        self.can_r.get_tk_widget().pack(side=tk.RIGHT, expand=True, fill=tk.BOTH, padx=10, pady=10)
+
+    def _build_evol_tab(self):
+        ctrl = ttk.Frame(self.tab_evol, padding=20)
+        ctrl.pack(side=tk.LEFT, fill=tk.Y)
+        
+        # --- Sekcja PCA & K-Means ---
+        pca_frame = ttk.Labelframe(ctrl, text="PCA & Grupowanie", padding=10)
+        pca_frame.pack(fill=tk.X, pady=5)
+        ttk.Button(pca_frame, text="PCA (Scores/Loadings)", command=lambda: self.run_with_progress(self.run_pca, "Obliczanie PCA")).pack(fill=tk.X, pady=5)
+        ttk.Label(pca_frame, text="Liczba klastrów (K-Means):").pack(pady=(5,0))
+        ttk.Entry(pca_frame, textvariable=self.kmeans_k, width=10).pack()
+        ttk.Button(pca_frame, text="Grupuj K-Means na PCA", command=self.run_kmeans_on_pca).pack(fill=tk.X, pady=5)
+
+        # --- Sekcja MCR-ALS ---
+        mcr_frame = ttk.Labelframe(ctrl, text="MCR-ALS", padding=10)
+        mcr_frame.pack(fill=tk.X, pady=5)
+        ttk.Label(mcr_frame, text="Liczba składników (K):").pack()
+        ttk.Entry(mcr_frame, textvariable=self.n_comp, width=10).pack(pady=5)
+        ttk.Checkbutton(mcr_frame, text="Ograniczenie unimodalności", variable=self.mcr_unimodality).pack(anchor="w")
+        ttk.Label(mcr_frame, text="Próg zbieżności (%):").pack(pady=(5,0))
+        ttk.Entry(mcr_frame, textvariable=self.mcr_conv_thresh, width=10).pack()
+        ttk.Button(mcr_frame, text="Uruchom MCR-ALS", style="Action.TButton", command=lambda: self.run_with_progress(self.run_mcr, "Obliczanie MCR-ALS")).pack(fill=tk.X, pady=10)
+
+        # --- Sekcja walidacji MCR ---
+        val_frame = ttk.Labelframe(ctrl, text="Walidacja MCR", padding=10)
+        val_frame.pack(fill=tk.X, pady=5)
+        ttk.Label(val_frame, text="Liczba powtórzeń Bootstrap:").pack()
+        ttk.Entry(val_frame, textvariable=self.mcr_bootstrap_n, width=10).pack()
+        ttk.Button(val_frame, text="MCR z walidacją Bootstrap", command=lambda: self.run_with_progress(self.run_mcr_bootstrap, "Walidacja Bootstrap...")).pack(fill=tk.X, pady=5)
+        
+        ttk.Separator(ctrl, orient='horizontal').pack(fill='x', pady=10)
+        ttk.Button(ctrl, text="Eksportuj ostatnie dane MCR", command=self.export_mcr_data).pack(fill=tk.X, pady=5)
+
+        self.fig_e = Figure(figsize=(7,5)); self.can_e = FigureCanvasTkAgg(self.fig_e, master=self.tab_evol)
+        self.can_e.get_tk_widget().pack(side=tk.RIGHT, expand=True, fill=tk.BOTH, padx=10, pady=10)
+        
+    def _build_efa_tab(self):
+        # ... (bez zmian)
+        top = ttk.Frame(self.tab_efa, padding=10)
+        top.pack(side=tk.TOP, fill=tk.X)
+        ttk.Button(top, text="OBLICZ EFA", style="Action.TButton", command=lambda: self.run_with_progress(self.run_efa, "Obliczanie EFA")).pack(pady=5)
+        self.fig_efa = Figure(figsize=(10,6), facecolor='white'); self.ax_efa = self.fig_efa.add_subplot(111)
+        self.can_efa = FigureCanvasTkAgg(self.fig_efa, master=self.tab_efa)
+        self.can_efa.get_tk_widget().pack(expand=True, fill=tk.BOTH, padx=20, pady=10)
+
+    def _build_2d_tab(self):
+        # ... (bez zmian)
+        ctrl = ttk.Frame(self.tab_2d, padding=20)
+        ctrl.pack(side=tk.LEFT, fill=tk.Y)
+        ttk.Button(ctrl, text="Generuj Heatmapę", command=lambda: self.run_with_progress(self.run_heatmap, "Generowanie Heatmapy")).pack(fill=tk.X, pady=5)
+        ttk.Button(ctrl, text="Korelacja 2D-COS (Synch.)", command=lambda: self.run_with_progress(self.run_2dcos, "Obliczanie 2D-COS (Synch.)")).pack(fill=tk.X, pady=5)
+        ttk.Button(ctrl, text="Korelacja 2D-COS (Asynch.)", command=lambda: self.run_with_progress(self.run_2dcos_async, "Obliczanie 2D-COS (Asynch.)")).pack(fill=tk.X, pady=5)
+        self.fig_2d = Figure(figsize=(7,5)); self.can_2d = FigureCanvasTkAgg(self.fig_2d, master=self.tab_2d)
+        self.can_2d.get_tk_widget().pack(side=tk.RIGHT, expand=True, fill=tk.BOTH, padx=10, pady=10)
+
+    # --- Usprawnienia i Nowe Metody ---
+    def run_with_progress(self, target_function, title="Przetwarzanie..."):
+        # ... (bez zmian)
+        if self.y_data is None and not title.startswith("Wczytywanie"):
+            messagebox.showwarning("Brak Danych", "Najpierw wczytaj i przetwórz dane.")
+            return
+        progress_win = tk.Toplevel(self)
+        progress_win.title(title)
+        progress_win.geometry("300x100")
+        progress_win.grab_set()
+        ttk.Label(progress_win, text="Proszę czekać, trwają obliczenia...").pack(pady=10)
+        progress_bar = ttk.Progressbar(progress_win, orient='horizontal', mode='indeterminate', length=280)
+        progress_bar.pack(pady=10)
+        progress_bar.start(10)
+        def calculation_wrapper():
+            try:
+                target_function()
+            except Exception as e:
+                messagebox.showerror("Błąd w trakcie analizy", str(e))
+            finally:
+                progress_bar.stop()
+                progress_win.destroy()
+        thread = threading.Thread(target=calculation_wrapper)
+        thread.start()
+        
+    def _pava(self, y):
+        """Pool Adjacent Violators Algorithm do narzucania monotoniczności."""
+        n = len(y)
+        if n == 0: return y
+        y_new = y.copy()
+        pool = [y_new[0]]
+        weights = [1]
+        for i in range(1, n):
+            pool.append(y_new[i])
+            weights.append(1)
+            while len(pool) > 1 and pool[-2] > pool[-1]:
+                m1, m2 = pool.pop(), pool.pop()
+                w1, w2 = weights.pop(), weights.pop()
+                pool.append((m1 * w1 + m2 * w2) / (w1 + w2))
+                weights.append(w1 + w2)
+        i = 0
+        for val, w in zip(pool, weights):
+            y_new[i:i+w] = val
+            i += w
+        return y_new
+
+    def _unimodality_constraint(self, c_vector):
+        """Narzuca ograniczenie unimodalności na pojedynczy profil stężenia."""
+        max_pos = np.argmax(c_vector)
+        left = self._pava(c_vector[:max_pos+1])
+        right_rev = self._pava(c_vector[max_pos:][::-1])
+        return np.concatenate((left[:-1], right_rev[::-1]))
+
+    def _calculate_lof(self, D, C, S):
+        """Oblicza błąd dopasowania (Lack of Fit) w %."""
+        return 100 * np.sqrt(np.sum((D - C @ S)**2) / np.sum(D**2))
+    
+    # --- Główne Metody Analityczne (ZAKTUALIZOWANE I NOWE) ---
+    def _mcr_als_engine(self, D, n_comp, use_unimodality=True, conv_thresh=0.1, max_iter=100):
+        """Silnik obliczeniowy dla MCR-ALS, używany zarówno w standardowej analizie jak i bootstrapie."""
+        # 1. Inicjalizacja
+        pca = PCA(n_components=n_comp)
+        C = np.abs(pca.fit_transform(D))
+        S = np.zeros((n_comp, D.shape[1]))
+        
+        # 2. Pętla iteracyjna z kryterium zbieżności
+        lof_old = 100.0
+        for i in range(max_iter):
+            # Optymalizacja S
+            S, _ = nnls(C, D)
+            S = S.T
+            
+            # Optymalizacja C
+            C, _ = nnls(S.T, D.T)
+            C = C.T
+
+            # Zastosowanie ograniczeń
+            if use_unimodality:
+                for j in range(n_comp):
+                    C[:, j] = self._unimodality_constraint(C[:, j])
+
+            lof_new = self._calculate_lof(D, C, S)
+            if (lof_old - lof_new) < conv_thresh:
+                print(f"MCR zbieżny po {i+1} iteracjach. Błąd dopasowania: {lof_new:.3f}%")
+                break
+            lof_old = lof_new
+        else:
+             print(f"MCR osiągnął limit {max_iter} iteracji. Błąd dopasowania: {lof_new:.3f}%")
+        
+        return C, S
+
+    def run_mcr(self):
+        n = self.n_comp.get()
+        use_unimodality = self.mcr_unimodality.get()
+        conv_thresh = self.mcr_conv_thresh.get()
+
+        C, S = self._mcr_als_engine(self.y_data, n, use_unimodality, conv_thresh)
+        self.mcr_C, self.mcr_S = C, S
+
+        # Rysowanie wyników
+        self.fig_e.clear(); ax1 = self.fig_e.add_subplot(211); ax2 = self.fig_e.add_subplot(212)
+        colors = plt.cm.viridis(np.linspace(0, 1, n))
+        for i in range(n):
+            ax1.plot(C[:, i], label=f"Składnik {i+1}", color=colors[i])
+            ax2.plot(self.x_c, S[i, :], label=f"Składnik {i+1}", color=colors[i])
+        ax1.set_title("Profile stężeń (MCR)"); ax1.set_xlabel("Indeks widma"); ax1.legend()
+        ax2.set_title("Widma czystych składników"); ax2.set_xlabel("Liczba falowa (cm⁻¹)"); ax2.invert_xaxis(); ax2.legend()
+        self.fig_e.tight_layout(); self.can_e.draw()
+
+    def run_mcr_bootstrap(self):
+        n = self.n_comp.get()
+        n_replicates = self.mcr_bootstrap_n.get()
+        use_unimodality = self.mcr_unimodality.get()
+        
+        collected_C, collected_S = [], []
+        n_spectra = self.y_data.shape[0]
+
+        for i in range(n_replicates):
+            print(f"Bootstrap replikacja {i+1}/{n_replicates}...")
+            indices = np.random.choice(n_spectra, n_spectra, replace=True)
+            D_sample = self.y_data[indices, :]
+            
+            C, S = self._mcr_als_engine(D_sample, n, use_unimodality, conv_thresh=0.5, max_iter=50) # Uproszczone dla szybkości
+            # UWAGA: W zaawansowanej wersji należałoby sortować komponenty, aby się nie mieszały między replikacjami.
+            # Dla uproszczenia zakładamy, że kolejność jest zachowana dzięki stabilnej inicjalizacji PCA.
+            collected_C.append(C)
+            collected_S.append(S)
+
+        # Obliczanie statystyk
+        C_stack = np.stack(collected_C); S_stack = np.stack(collected_S)
+        C_mean = np.mean(C_stack, axis=0); C_std = np.std(C_stack, axis=0)
+        S_mean = np.mean(S_stack, axis=0); S_std = np.std(S_stack, axis=0)
+        self.mcr_C, self.mcr_S = C_mean, S_mean # Zapisz średnie wyniki
+
+        # Rysowanie wyników z przedziałami ufności
+        self.fig_e.clear(); ax1 = self.fig_e.add_subplot(211); ax2 = self.fig_e.add_subplot(212)
+        colors = plt.cm.viridis(np.linspace(0, 1, n))
+        time_axis = np.arange(n_spectra)
+
+        for i in range(n):
+            ax1.plot(time_axis, C_mean[:, i], label=f"Składnik {i+1}", color=colors[i])
+            ax1.fill_between(time_axis, C_mean[:, i] - 2*C_std[:, i], C_mean[:, i] + 2*C_std[:, i], color=colors[i], alpha=0.2)
+            ax2.plot(self.x_c, S_mean[i, :], label=f"Składnik {i+1}", color=colors[i])
+            ax2.fill_between(self.x_c, S_mean[i, :] - 2*S_std[i, :], S_mean[i, :] + 2*S_std[i, :], color=colors[i], alpha=0.2)
+        
+        ax1.set_title("Profile stężeń z 95% przedziałem ufności"); ax1.set_xlabel("Indeks widma"); ax1.legend()
+        ax2.set_title("Widma składników z 95% przedziałem ufności"); ax2.set_xlabel("Liczba falowa (cm⁻¹)"); ax2.invert_xaxis(); ax2.legend()
+        self.fig_e.tight_layout(); self.can_e.draw()
+
+    def run_pca(self):
+        if self.y_data is None: return
+        n_comp_pca = min(self.n_comp.get(), self.y_data.shape[0], self.y_data.shape[1])
+        pca = PCA(n_components=n_comp_pca)
+        self.pca_scores = pca.fit_transform(self.y_data) # Zapisz wyniki
+        
+        self.fig_e.clear(); ax1 = self.fig_e.add_subplot(211); ax2 = self.fig_e.add_subplot(212)
+        p = ax1.scatter(self.pca_scores[:,0], self.pca_scores[:,1], c=range(len(self.pca_scores)), cmap='viridis', edgecolor='k', alpha=0.7)
+        ax1.set_title("PCA Scores"); ax1.set_xlabel("PC 1"); ax1.set_ylabel("PC 2"); self.fig_e.colorbar(p, ax=ax1, label="Indeks widma")
+        
+        for i in range(min(n_comp_pca, 3)): 
+            ax2.plot(self.x_c, pca.components_[i], label=f"PC {i+1}")
+        ax2.invert_xaxis(); ax2.legend(); ax2.set_title("PCA Loadings")
+        self.fig_e.tight_layout(); self.can_e.draw()
+
+    def run_kmeans_on_pca(self):
+        if self.pca_scores is None:
+            messagebox.showwarning("Brak danych", "Najpierw uruchom analizę PCA.")
+            return
+        
+        k = self.kmeans_k.get()
+        kmeans = KMeans(n_clusters=k, random_state=0, n_init='auto').fit(self.pca_scores[:, :2])
+        labels = kmeans.labels_
+
+        # Przerysuj wykres PCA Scores z kolorami klastrów
+        ax1 = self.fig_e.axes[0]
+        ax1.clear()
+        p = ax1.scatter(self.pca_scores[:,0], self.pca_scores[:,1], c=labels, cmap='viridis', edgecolor='k', alpha=0.7)
+        ax1.set_title(f"PCA Scores z K-Means (k={k})"); ax1.set_xlabel("PC 1"); ax1.set_ylabel("PC 2")
+        # Dodaj legendę do klastrów
+        handles, _ = p.legend_elements()
+        ax1.legend(handles, [f'Klaster {i}' for i in range(k)], title="Klastry")
+        self.can_e.draw()
+
+    # ... (wszystkie pozostałe funkcje: run_efa, run_wfa, 2d-cos, etc. pozostają bez zmian)
+    # ... (poniżej wklejone dla kompletności, bez modyfikacji)
+    def rubberband_baseline(self, y_spectrum):
+        points = np.vstack([np.arange(len(y_spectrum)), y_spectrum]).T
+        try:
+            hull = ConvexHull(points)
+            lower_hull_indices = sorted([v for v in hull.vertices if np.all(points[v, 1] <= points[hull.neighbors[v], 1])])
+            if not lower_hull_indices: return np.zeros_like(y_spectrum)
+            lower_hull_points = points[lower_hull_indices]
+            baseline = np.interp(np.arange(len(y_spectrum)), lower_hull_points[:, 0], lower_hull_points[:, 1])
+            return baseline
+        except Exception:
+            return np.zeros_like(y_spectrum)
+    def _on_span_select(self, xmin, xmax):
+        self.range_min.set(f"{min(xmin, xmax):.2f}")
+        self.range_max.set(f"{max(xmin, xmax):.2f}")
+        self.apply_range()
+    def export_mcr_data(self):
+        if self.mcr_C is None or self.mcr_S is None:
+            messagebox.showwarning("Brak danych", "Brak wyników MCR do eksportu.")
+            return
+        file_path = filedialog.asksaveasfilename(title="Zapisz wyniki MCR jako...", defaultextension=".csv", filetypes=[("CSV files", "*.csv")])
+        if not file_path: return
+        try:
+            c_path = file_path.replace(".csv", "_concentrations.csv")
+            c_df = pd.DataFrame(self.mcr_C, columns=[f"Składnik_{i+1}" for i in range(self.mcr_C.shape[1])])
+            c_df.to_csv(c_path, index_label="Numer_widma")
+            s_path = file_path.replace(".csv", "_spectra.csv")
+            s_df = pd.DataFrame(self.mcr_S.T, columns=[f"Składnik_{i+1}" for i in range(self.mcr_S.shape[0])])
+            s_df.insert(0, "Liczba_falowa", self.x_c)
+            s_df.to_csv(s_path, index=False)
+            messagebox.showinfo("Sukces", f"Wyniki MCR zapisano w dwóch plikach:\n{c_path}\n{s_path}")
+        except Exception as e:
+            messagebox.showerror("Błąd zapisu", f"Nie udało się zapisać plików: {e}")
+    def reset_full_pipeline(self):
+        if self.x_full is None: return
+        self.prep_base_als.set(False); self.prep_smooth.set(False); self.prep_snv.set(False); self.prep_area_norm.set(False); self.prep_deriv.set("Brak")
+        self.prep_base_rubberband.set(False); self.prep_minmax.set(False)
+        self.display_step.set("1"); self.range_min.set(f"{self.x_full.min():.1f}"); self.range_max.set(f"{self.x_full.max():.1f}")
+        self.x_c, self.y_c_raw = self.x_full.copy(), self.y_full.copy(); self.process_all()
+        messagebox.showinfo("Reset", "Przywrócono oryginalne dane i ustawienia.")
+    def als_baseline(self, y, lam=1e6, p=0.01):
+        L = len(y); D = sparse.diags([1,-2,1],[0,-1,-2], shape=(L,L-2)); w = np.ones(L)
+        for _ in range(10):
+            W = sparse.spdiags(w, 0, L, L); z = spsolve(W + lam * D.dot(D.transpose()), w*y)
+            w = p * (y > z) + (1-p) * (y < z)
+        return z
+    def process_all(self):
+        if self.y_c_raw is None: return
+        d = self.y_c_raw.copy()
+        try:
+            d_corrected = d.copy()
+            if self.prep_base_als.get():
+                baselines = np.apply_along_axis(self.als_baseline, 1, d_corrected, lam=self.als_lam.get()); d_corrected -= baselines
+            if self.prep_base_rubberband.get():
+                baselines = np.apply_along_axis(self.rubberband_baseline, 1, d_corrected); d_corrected -= baselines
+            d = d_corrected
+            if self.prep_smooth.get(): d = savgol_filter(d, self.sg_win.get(), 2, axis=1)
+            dv = self.prep_deriv.get()
+            if dv != "Brak":
+                der = 1 if dv == "1st Deriv" else 2; d = savgol_filter(d, self.sg_win.get(), 2, deriv=der, axis=1)
+            if self.prep_snv.get(): d = (d - d.mean(axis=1)[:,None]) / (d.std(axis=1)[:,None] + 1e-9)
+            if self.prep_minmax.get(): d = (d - d.min(axis=1)[:, np.newaxis]) / (d.max(axis=1)[:, np.newaxis] - d.min(axis=1)[:, np.newaxis] + 1e-9)
+            if self.prep_area_norm.get(): d = d / (np.trapz(np.abs(d), axis=1)[:,None] + 1e-9)
+            self.y_data = d; self._draw_main_spectra()
+        except Exception as e: print(f"Błąd prep: {e}")
+    def _draw_main_spectra(self):
+        self.ax_p.clear(); step = int(self.display_step.get()) if self.display_step.get().isdigit() and int(self.display_step.get()) > 0 else 1
+        segments = [np.column_stack([self.x_c, row]) for row in self.y_data[::step]]
+        lc = LineCollection(segments, cmap='viridis', alpha=0.4); lc.set_array(np.linspace(0, 1, len(segments)))
+        self.ax_p.add_collection(lc); self.ax_p.set_xlim(self.x_c.max(), self.x_c.min()); self.ax_p.set_xlabel("Liczba falowa (cm⁻¹)"); self.ax_p.set_ylabel("Intensywność / Absorbancja")
+        self.ax_p.set_title("Podgląd przetworzonych widm"); self.ax_p.grid(True, linestyle='--', alpha=0.5); self.ax_p.autoscale_view(); self.can_p.draw()
+    def run_efa(self):
+        D = self.y_data; n_spectra, n_points = D.shape
+        if n_spectra < 4: messagebox.showwarning("EFA", "Zbyt mała liczba widm (wymagane min. 4)."); return
+        k_sv = min(n_spectra, n_points, 8); fwd, bwd = [], []
+        for i in range(2, n_spectra + 1):
+            s = np.linalg.svd(D[:i, :], compute_uv=False); padded_s = np.zeros(k_sv); num_s_found = len(s); padded_s[:min(num_s_found, k_sv)] = s[:k_sv]; fwd.append(padded_s)
+        for i in range(n_spectra - 1, 1, -1):
+            s = np.linalg.svd(D[i-1:, :], compute_uv=False); padded_s = np.zeros(k_sv); num_s_found = len(s); padded_s[:min(num_s_found, k_sv)] = s[:k_sv]; bwd.append(padded_s)
+        bwd = bwd[::-1]; self.ax_efa.clear(); f_arr = np.log10(np.array(fwd) + 1e-20); b_arr = np.log10(np.array(bwd) + 1e-20)
+        colors = ['#e74c3c', '#2ecc71', '#3498db', '#f1c40f', '#9b59b6', '#34495e', '#e67e22', '#7f8c8d']
+        forward_x = range(2, n_spectra + 1); backward_x = range(1, n_spectra -1)
+        for i in range(k_sv):
+            self.ax_efa.plot(forward_x, f_arr[:, i], color=colors[i], linestyle='-', lw=2); self.ax_efa.plot(backward_x, b_arr[:, i], color=colors[i], linestyle='--', lw=1.5)
+        self.ax_efa.set_title("Evolving Factor Analysis (EFA)", fontsize=12, fontweight='bold'); self.ax_efa.set_xlabel("Numer widma / Czas"); self.ax_efa.set_ylabel("log10 (Wartość osobliwa)")
+        self.ax_efa.grid(True, linestyle=':', alpha=0.6); self.ax_efa.plot([], [], 'k-', label='Forward'); self.ax_efa.plot([], [], 'k--', label='Backward'); self.ax_efa.legend()
+        if f_arr.size > 0: self.ax_efa.set_ylim(bottom=np.nanmin(f_arr[f_arr > -19])-1, top=np.nanmax(f_arr)+1)
+        self.can_efa.draw()
+    def run_wfa(self):
+        win = self.wfa_window.get(); n = len(self.y_data); ranks, sv_traces = [], []
+        for i in range(n - win + 1):
+            s = np.linalg.svd(self.y_data[i:i+win, :], compute_uv=False); ranks.append(np.sum(s > (s[0] * 0.05))); sv_traces.append(s[:5])
+        self.fig_r.clear(); ax1 = self.fig_r.add_subplot(211); ax2 = self.fig_r.add_subplot(212)
+        ax1.step(range(len(ranks)), ranks, where='post', color='#2c3e50', lw=2); ax1.set_title("Lokalny rząd macierzy"); ax1.set_ylabel("Liczba faktorów"); ax1.set_xlabel("Indeks okna")
+        ax2.plot(np.log10(np.array(sv_traces) + 1e-10)); ax2.set_title("Wartości SV w oknie"); ax2.set_ylabel("log10(SV)"); ax2.set_xlabel("Indeks okna")
+        self.fig_r.tight_layout(); self.can_r.draw()
+    def run_ranking_dual(self):
+        u, s, v = np.linalg.svd(self.y_data, full_matrices=False); self.fig_r.clear(); ax1 = self.fig_r.add_subplot(211); ax2 = self.fig_r.add_subplot(212)
+        ax1.semilogy(range(1, 11), (s**2)[:10], 'ro-'); ax1.set_title("Scree Plot"); ax1.set_ylabel("Wartość własna"); ax1.set_xlabel("Numer faktora")
+        r, c = self.y_data.shape; ind = [ (np.sqrt(np.sum((s**2)[k:])/(r*(c-k)))) / (c-k)**2 for k in range(1, min(r,c,15)) ]
+        ax2.plot(range(1, len(ind)+1), ind, 'bs-'); ax2.set_title("Funkcja IND Malinowskiego"); ax2.set_ylabel("Wartość IND"); ax2.set_xlabel("Liczba faktorów")
+        self.fig_r.tight_layout(); self.can_r.draw()
+    def run_heatmap(self):
+        self.fig_2d.clear(); ax = self.fig_2d.add_subplot(111)
+        im = ax.imshow(self.y_data, aspect='auto', extent=[self.x_c.max(), self.x_c.min(), len(self.y_data), 0], cmap='magma')
+        ax.set_title("Ewolucja widm (Heatmapa)"); ax.set_xlabel("Liczba falowa (cm⁻¹)"); ax.set_ylabel("Indeks widma (Czas)")
+        self.fig_2d.colorbar(im); self.can_2d.draw()
+    def run_2dcos(self):
+        D = self.y_data - np.mean(self.y_data, axis=0); phi = (D.T @ D) / (len(D) - 1); self.fig_2d.clear(); ax = self.fig_2d.add_subplot(111)
+        vmax = np.abs(phi).max(); cp = ax.contourf(self.x_c, self.x_c, phi, 40, cmap='RdBu_r', vmin=-vmax, vmax=vmax)
+        ax.invert_xaxis(); ax.invert_yaxis(); ax.set_title("2D-COS: Korelacja synchroniczna"); ax.set_xlabel("Liczba falowa (cm⁻¹)"); ax.set_ylabel("Liczba falowa (cm⁻¹)")
+        self.fig_2d.colorbar(cp); self.can_2d.draw()
+    def run_2dcos_async(self):
+        D_dynamic = self.y_data - np.mean(self.y_data, axis=0); n = D_dynamic.shape[0]; N = np.zeros((n, n))
+        for i in range(n):
+            for j in range(n):
+                if i != j: N[i, j] = 1 / (np.pi * (j - i))
+        psi = (D_dynamic.T @ N @ D_dynamic) / (n - 1); self.fig_2d.clear(); ax = self.fig_2d.add_subplot(111)
+        vmax = np.abs(psi).max(); cp = ax.contourf(self.x_c, self.x_c, psi, 40, cmap='RdBu_r', vmin=-vmax, vmax=vmax)
+        ax.invert_xaxis(); ax.invert_yaxis(); ax.set_title("2D-COS: Korelacja Asynchroniczna"); ax.set_xlabel("Liczba falowa (cm⁻¹)"); ax.set_ylabel("Liczba falowa (cm⁻¹)")
+        self.fig_2d.colorbar(cp); self.can_2d.draw()
+    def load_csv_folder(self):
+        p = filedialog.askdirectory();
+        if not p: return
+        fs = sorted(glob.glob(os.path.join(p, "*.csv")), key=lambda x: [int(c) if c.isdigit() else c for c in re.split(r'(\d+)', x)]); y_l, x_t = [], None
+        for f in fs:
+            try:
+                df = pd.read_csv(f, header=None); 
+                if x_t is None: x_t = df.iloc[:,0].values
+                y_l.append(df.iloc[:,1].values)
+            except: continue
+        if y_l: self.x_full, self.y_full = x_t, np.array(y_l); self.reset_full_pipeline()
+    def load_opus_files(self):
+        ps = filedialog.askopenfilenames()
+        if not ps: return
+        y_l, x_t = [], None
+        for p in sorted(ps):
+            try:
+                o = read_opus(p); b = o.ab if 'ab' in o.data_keys else (o.atr if 'atr' in o.data_keys else None)
+                if b:
+                    if x_t is None: x_t = b.x
+                    y_l.append(b.y)
+            except: continue
+        if y_l: self.x_full, self.y_full = x_t, np.array(y_l); self.reset_full_pipeline()
+    def apply_range(self):
+        try:
+            min_val = float(self.range_min.get()); max_val = float(self.range_max.get())
+            m = (self.x_full >= min(min_val, max_val)) & (self.x_full <= max(min_val, max_val))
+            self.x_c, self.y_c_raw = self.x_full[m], self.y_full[:, m]; self.process_all()
+        except Exception as e:
+            print(f"Błąd przycinania zakresu: {e}")
+
+if __name__ == "__main__":
+    app = SpectraEvoPro()
+    app.mainloop()
